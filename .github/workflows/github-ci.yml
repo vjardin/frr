@@ -149,44 +149,64 @@ jobs:
           New-ItemProperty -Force -Path $k -Name DumpFolder -PropertyType ExpandString -Value 'C:\dumps' | Out-Null
           New-ItemProperty -Force -Path $k -Name DumpType -PropertyType DWord -Value 2 | Out-Null
           New-Item -ItemType Directory -Force C:\dumps | Out-Null
-      - name: DEBUG zebra with debug logs
-        if: ${{ always() }}
-        run: |
-          cd build
-          printf 'debug zebra kernel\ndebug zebra rib detailed\ndebug zebra events\ndebug zebra dplane detailed\ndebug zebra nht\n' > zebra-debug.conf
-          echo "######## zebra alone"
-          ./zebra.exe -N dbg1 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > zebra1.out 2>&1 &
-          pid=$!
-          sleep 12
-          if kill -0 $pid 2>/dev/null; then echo "zebra alone: still running"; kill $pid; else wait $pid || echo "zebra alone: exit code $?"; fi
-          echo "lines: $(wc -l < zebra1.out)"; tail -150 zebra1.out
-          echo "######## zebra with mgmtd"
-          ./mgmtd.exe -N dbg2 -A 127.0.0.1 --log stdout > mgmtd2.out 2>&1 &
-          mpid=$!
-          sleep 2
-          ./zebra.exe -N dbg2 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > zebra2.out 2>&1 &
-          pid=$!
-          sleep 12
-          if kill -0 $pid 2>/dev/null; then echo "zebra with mgmtd: still running"; kill $pid; else wait $pid || echo "zebra with mgmtd: exit code $?"; fi
-          kill $mpid 2>/dev/null || true
-          echo "lines: $(wc -l < zebra2.out)"; tail -150 zebra2.out
-          echo "######## mgmtd"; tail -30 mgmtd2.out
-      - name: DEBUG zebra under a debugger
+      - name: DEBUG zebra and its clients under a debugger
         if: ${{ always() }}
         run: |
           cd build
           cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/${{ matrix.cfg.arch }}/cdb.exe"
-          ls -la "$cdb" || true
-          command -v lldb || true
-          ./mgmtd.exe -N dbg3 -A 127.0.0.1 --log stdout > mgmtd3.out 2>&1 &
-          mpid=$!
+          clients="bgpd ripd ripngd ospfd ospf6d isisd fabricd staticd eigrpd babeld bfdd sharpd"
+          printf 'debug zebra events\ndebug zebra packet\n' > zebra-debug.conf
+          ./mgmtd.exe -N dbg4 -A 127.0.0.1 --log stdout > mgmtd4.out 2>&1 &
           sleep 2
-          if [ -x "$cdb" ]; then
-            timeout 90 "$cdb" -g -G -y "$(cygpath -w "$PWD")" -c "g; .echo ==== STACK; kp 60; .echo ==== ALL; ~*kp 30; q" \
-              zebra.exe -N dbg3 -A 127.0.0.1 --log stdout 2>&1 | tail -200 || true
-          fi
-          kill $mpid 2>/dev/null || true
+          "$cdb" -G -y "$(cygpath -w "$PWD")" \
+            -c "g; .echo ==== STACK; kp 60; .echo ==== ALL; ~*kp 30; .echo ==== END; q" \
+            zebra.exe -N dbg4 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > cdb4.out 2>&1 &
+          sleep 8
+          for d in $clients; do
+            ./$d.exe -N dbg4 -A 127.0.0.1 --log stdout > $d-4.out 2>&1 &
+          done
+          sleep 30
+          echo "zebra.exe running: $(tasklist | grep -ci 'zebra.exe' || true)"
+          taskkill //F //IM cdb.exe > /dev/null 2>&1 || true
+          for d in zebra mgmtd $clients; do taskkill //F //IM $d.exe > /dev/null 2>&1 || true; done
+          sleep 2
+          echo "######## end of the zebra log"
+          grep -a "ZEBRA:" cdb4.out | tail -40 || true
+          echo "######## debugger"
+          grep -a -n -E "second chance|first chance|Security check|c0000409|c0000005" cdb4.out | tail -10 || true
+          awk '/==== STACK/{p=1} p' cdb4.out | head -220 || true
+      - name: DEBUG zebra and its clients one at a time
+        if: ${{ always() }}
+        run: |
+          cd build
+          clients="bgpd ripd ripngd ospfd ospf6d isisd fabricd staticd eigrpd babeld bfdd sharpd"
+          ./mgmtd.exe -N dbg5 -A 127.0.0.1 --log stdout > mgmtd5.out 2>&1 &
+          sleep 2
+          ./zebra.exe -N dbg5 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > zebra5.out 2>&1 &
+          zpid=$!
+          sleep 5
+          for d in $clients; do
+            ./$d.exe -N dbg5 -A 127.0.0.1 --log stdout > $d-5.out 2>&1 &
+            sleep 5
+            if kill -0 $zpid 2>/dev/null; then echo "after $d: zebra is running"; else echo "after $d: zebra is DEAD"; break; fi
+          done
+          for d in zebra mgmtd $clients; do taskkill //F //IM $d.exe > /dev/null 2>&1 || true; done
+          sleep 1
+          echo "######## end of the zebra log"; tail -60 zebra5.out
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: DEBUG crash dumps
+        if: ${{ always() }}
+        run: |
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/${{ matrix.cfg.arch }}/cdb.exe"
           ls -la /c/dumps || true
+          for f in /c/dumps/*.dmp; do
+            [ -f "$f" ] || continue
+            echo "######## $f"
+            "$cdb" -z "$(cygpath -w "$f")" -y "$(cygpath -w "$PWD/build")" \
+              -c ".ecxr; .echo ==== STACK; kp 60; .echo ==== ALL; ~*kp 30; .echo ==== END; q" 2>&1 |
+              awk '/==== STACK/{p=1} p' | head -200 || true
+          done
       - name: DEBUG upload
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
@@ -198,6 +218,3 @@ jobs:
             build/zebra.pdb
             build/*.out
           if-no-files-found: ignore
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
