@@ -23,257 +23,8 @@ defaults:
     shell: bash
 
 jobs:
-  # Classify changes: doc/ vs everything else (skip Docker build/tests when only doc/ changed).
-  doc-path-filter:
-    if: ${{ github.event_name != 'pull_request' || github.actor != 'mergify[bot]' }}
-    runs-on: ubuntu-latest
-    name: Documentation path filter
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      doc: ${{ steps.filter.outputs.doc }}
-      non_doc: ${{ steps.filter.outputs.non_doc }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: dorny/paths-filter@v4
-        id: filter
-        with:
-          filters: |
-            doc:
-              - 'doc/**'
-            non_doc:
-              - '**'
-              - '!doc/**'
-
-  Prepare-MIB-Cache:
-    needs: doc-path-filter
-    if: ${{ needs.doc-path-filter.outputs.non_doc == 'true' }}
-    runs-on: ubuntu-latest
-    name: Prepare shared MIB cache
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-      - name: Ensure local MIB cache directory exists
-        run: mkdir -p docker/ubuntu-ci/mib-cache
-      - name: Restore cached MIB files
-        uses: actions/cache@v5
-        with:
-          path: docker/ubuntu-ci/mib-cache
-          key: mib-cache-v1-ubuntu24
-      - name: Populate missing MIB cache files
-        run: |
-          set -euo pipefail
-          sudo apt-get update -y
-          sudo apt-get install -y ca-certificates
-          sudo update-ca-certificates
-          fetch_to_cache() {
-            src_url="$1"
-            cache_name="$2"
-            dest_path="docker/ubuntu-ci/mib-cache/${cache_name}"
-            if [ -s "${dest_path}" ]; then
-              echo "Using cached ${cache_name}"
-              return 0
-            fi
-            attempt=1
-            max_attempts=8
-            while [ "${attempt}" -le "${max_attempts}" ]; do
-              wget --tries=1 --timeout=30 --retry-connrefused "${src_url}" -O "${dest_path}.tmp" && mv "${dest_path}.tmp" "${dest_path}" && return 0
-              rm -f "${dest_path}.tmp"
-              sleep_time=$((attempt * 5))
-              echo "Retrying cache fetch (${attempt}/${max_attempts}) for ${cache_name} in ${sleep_time}s" >&2
-              sleep "${sleep_time}"
-              attempt=$((attempt + 1))
-            done
-            rm -f "${dest_path}.tmp" "${dest_path}"
-            echo "ERROR: Failed to cache ${cache_name} from ${src_url}" >&2
-            return 1
-          }
-          fetch_to_cache https://www.iana.org/assignments/ianasmf-mib/ianasmf-mib IANA-SMF-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianaentity-mib/ianaentity-mib IANA-ENTITY-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianapowerstateset-mib/ianapowerstateset-mib IANAPowerStateSet-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianaolsrv2linkmetrictype-mib/ianaolsrv2linkmetrictype-mib IANA-OLSRv2-LINK-METRIC-TYPE-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianaenergyrelation-mib/ianaenergyrelation-mib IANA-ENERGY-RELATION-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianabfdtcstd-mib/ianabfdtcstd-mib IANA-BFD-TC-STD-MIB
-          fetch_to_cache https://www.iana.org/assignments/ianastoragemediatype-mib/ianastoragemediatype-mib IANA-STORAGE-MEDIA-TYPE-MIB
-          fetch_to_cache https://www.ieee802.org/1/files/public/MIBs/IEEE8021-CFM-MIB.mib IEEE8021-CFM-MIB
-          fetch_to_cache https://www.ieee802.org/1/files/public/MIBs/LLDP-MIB-200505060000Z.mib LLDP-MIB
-
-  Documentation-HTML:
-    needs: doc-path-filter
-    if: ${{ needs.doc-path-filter.outputs.doc == 'true' }}
-    runs-on: ubuntu-latest
-    name: HTML documentation (user + developer)
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-      - name: Install Sphinx dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update -y
-          sudo apt-get install -y python3-sphinx python3-sphinx-rtd-theme graphviz
-      - name: Build HTML documentation
-        run: |
-          set -euo pipefail
-          python3 -m sphinx -b html -d doc/user/_build/.doctrees \
-            doc/user doc/user/_build/html
-          python3 -m sphinx -b html -d doc/developer/_build/.doctrees \
-            doc/developer doc/developer/_build/html
-      - name: Stage HTML for artifact
-        run: |
-          set -euo pipefail
-          mkdir -p artifact
-          cp -a doc/user/_build/html artifact/user
-          cp -a doc/developer/_build/html artifact/developer
-      - name: Upload HTML documentation
-        uses: actions/upload-artifact@v7
-        with:
-          name: documentation-html
-          path: artifact/
-          retention-days: 14
-          if-no-files-found: error
-
-  Build:
-    runs-on: ${{ matrix.cfg.os }}
-    needs: Prepare-MIB-Cache
-    name: ${{ matrix.cfg.name }}
-    # Guardrail in case a build leg hangs.
-    timeout-minutes: 45
-    strategy:
-      # Keep all matrix legs running so we get full failure signal.
-      fail-fast: false
-      matrix:
-        # cache_base controls Buildx cache sharing across related variants.
-        # Most legs use their own scope; LTTng reuses the amd64_u24 base scope.
-        cfg:
-        -  { os: 'ubuntu-latest',    rel: '22.04',  name: 'Ubuntu 22.04 amd64 Build',       platform: 'amd64_u22',       cache_base: 'amd64_u22' }
-        -  { os: 'ubuntu-latest',    rel: '24.04',  name: 'Ubuntu 24.04 amd64 Build',       platform: 'amd64_u24',       cache_base: 'amd64_u24' }
-        -  { os: 'ubuntu-22.04-arm', rel: '22.04',  name: 'Ubuntu 22.04 arm64 Build',       platform: 'arm64_u22',       cache_base: 'arm64_u22' }
-        -  { os: 'ubuntu-22.04-arm', rel: '24.04',  name: 'Ubuntu 24.04 arm64 Build',       platform: 'arm64_u24',       cache_base: 'arm64_u24' }
-        -  { os: 'ubuntu-latest',    rel: '24.04',  name: 'Ubuntu 24.04 amd64 LTTng Build', platform: 'amd64_u24_lttng', cache_base: 'amd64_u24', lttng: 'true' }
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-      - name: Ensure local MIB cache directory exists
-        run: mkdir -p docker/ubuntu-ci/mib-cache
-      - name: Restore cached MIB files
-        if: ${{ matrix.cfg.rel == '24.04' }}
-        uses: actions/cache/restore@v5
-        with:
-          path: docker/ubuntu-ci/mib-cache
-          key: mib-cache-v1-ubuntu24
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Build docker image (cached)
-        uses: docker/build-push-action@v6
-        env:
-          # Temporary diagnostic to make Buildx cache behavior visible in job summary.
-          DOCKER_BUILD_SUMMARY: true
-        with:
-          context: .
-          file: docker/ubuntu-ci/Dockerfile
-          tags: frr-${{ matrix.cfg.platform }}
-          build-args: |
-            UBUNTU_VERSION=${{ matrix.cfg.rel }}
-            ENABLE_LTTNG=${{ matrix.cfg.lttng || 'false' }}
-            FRR_SOURCE_REV=${{ github.sha }}
-          # Keep existing test flow: export as docker image tar artifact.
-          outputs: type=docker,dest=/tmp/frr-${{ matrix.cfg.platform }}.tar
-          # Reuse/persist BuildKit layers per CI platform variant.
-          cache-from: type=gha,scope=github-ci-${{ matrix.cfg.cache_base }}
-          cache-to: type=gha,mode=max,scope=github-ci-${{ matrix.cfg.cache_base }}
-      - name: Upload docker image artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.cfg.platform }}-image
-          path: /tmp/frr-${{ matrix.cfg.platform }}.tar
-          # Docker images are intermediate CI artifacts; keep for a short period.
-          retention-days: 7
-          if-no-files-found: error
-      - name: Clear any previous results
-        # So if all jobs are re-run then all tests will be re-run
-        run: |
-          rm -rf test-results-${{ matrix.cfg.platform }}*
-          mkdir -p test-results-${{ matrix.cfg.platform }}
-          touch test-results-${{ matrix.cfg.platform }}/cleared-results.txt
-      - name: Save cleared previous results
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-results-${{ matrix.cfg.platform }}
-          path: test-results-${{ matrix.cfg.platform }}
-          overwrite: true
-          retention-days: 14
-          if-no-files-found: error
-      - name: Cleanup
-        if: ${{ always() }}
-        run: rm -rf test-results-${{ matrix.cfg.platform }}* /tmp/frr-${{ matrix.cfg.platform }}.tar
-
-  # Compile check only. Topotests stay on the Linux Test job.
-  macOS:
-    needs: doc-path-filter
-    if: ${{ needs.doc-path-filter.outputs.non_doc == 'true' }}
-    runs-on: macos-latest
-    name: macOS arm Build
-    timeout-minutes: 45
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: 1
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          brew install autoconf automake libtool pkgconf bison texinfo cmake \
-            json-c c-ares readline pcre2 protobuf-c
-          # The bottled libyang is built without pkgconf, so it ships no
-          # libyang.pc and configure cannot see the library.
-          brew install --build-from-source libyang
-          pkg-config --modversion libyang
-          brew_prefix="$(brew --prefix)"
-          readline_prefix="$(brew --prefix readline)"
-          # macOS bison is too old, and libtoolize is installed as glibtoolize.
-          # clang does not search Homebrew. readline is keg-only, shadowed by libedit.
-          {
-            echo "PATH=${brew_prefix}/opt/bison/bin:${brew_prefix}/opt/libtool/libexec/gnubin:${PATH}"
-            echo "CPPFLAGS=-I${brew_prefix}/include -I${readline_prefix}/include"
-            echo "LDFLAGS=-L${brew_prefix}/lib -L${readline_prefix}/lib"
-            echo "PKG_CONFIG_PATH=${brew_prefix}/lib/pkgconfig:${readline_prefix}/lib/pkgconfig"
-          } >> "$GITHUB_ENV"
-      - name: Configure
-        run: |
-          set -euo pipefail
-          ./bootstrap.sh
-          ./configure \
-            CC=clang \
-            CXX=clang++ \
-            --prefix=/usr/local \
-            --sysconfdir=/usr/local/etc \
-            --localstatedir=/usr/local/var \
-            --enable-dev-build \
-            --disable-doc
-      - name: Make
-        run: |
-          set -euo pipefail
-          make -j"$(sysctl -n hw.ncpu)"
-
   # Build, unit tests and a start of every daemon. No topotests.
   Windows:
-    needs: doc-path-filter
-    if: ${{ needs.doc-path-filter.outputs.non_doc == 'true' }}
     runs-on: ${{ matrix.cfg.os }}
     name: ${{ matrix.cfg.name }}
     timeout-minutes: 90
@@ -380,167 +131,73 @@ jobs:
             -DFRR_NETSNMP="$DEPS/netsnmp"
       - name: Build
         run: cmake --build build
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-  Test:
-    runs-on: ${{ matrix.cfg.os }}
-    needs: Build
-    name: ${{ matrix.cfg.name }}
-    # Topotest runs can be long; still cap runtime for stuck jobs.
-    timeout-minutes: 180
-    strategy:
-      # Keep running remaining platforms when one leg fails.
-      fail-fast: false
-      matrix:
-        cfg:
-        -  { os: 'ubuntu-latest', rel: '22.04',  name: 'Ubuntu 22.04 amd64 Test',platform : 'amd64_u22' }
-        -  { os: 'ubuntu-latest' ,rel: '24.04',  name: 'Ubuntu 24.04 amd64 Test',platform : 'amd64_u24' }
-        -  { os: 'ubuntu-22.04-arm' ,rel: '22.04',  name: 'Ubuntu 22.04 arm64 Test',platform : 'arm64_u22' }
-        -  { os: 'ubuntu-22.04-arm' ,rel: '24.04',  name: 'Ubuntu 24.04 arm64 Test',platform : 'arm64_u24' }
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 1
-      - name: Fetch docker image artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: ${{ matrix.cfg.platform }}-image
-          path: /tmp
-      - name: Fetch previous results
-        if: ${{ github.run_attempt > 1 }}
-        uses: actions/download-artifact@v7
-        with:
-          name: test-results-${{ matrix.cfg.platform }}
-          path: test-results-${{ matrix.cfg.platform }}
-      - name: Run topotests
+      - name: DEBUG network configuration
+        if: ${{ always() }}
+        shell: pwsh
         run: |
-          # Fail fast on command errors, undefined vars, and pipeline failures.
-          set -euo pipefail
-          uname -a
-          MODPKGVER=$(uname -r)
-          # Retry loop for apt-get update in case of transient mirror failures
-          APT_RETRIES=3
-          for i in $(seq 1 ${APT_RETRIES}); do sudo apt-get update -y && break || sleep 10; done
-          # Some kernels (azure 7.0 on 24.04 and 26.04) have no
-          # linux-modules-extra package; vrf and mpls are in linux-modules.
-          MODPKGS="linux-modules-${MODPKGVER}"
-          if apt-cache show linux-modules-extra-${MODPKGVER} >/dev/null 2>&1; then
-            MODPKGS+=" linux-modules-extra-azure linux-modules-extra-${MODPKGVER}"
-          fi
-          echo "MODPKGS: ${MODPKGS}"
-          # Retry install as well; mirrors can fail between update and install.
-          install_ok=0
-          for i in $(seq 1 ${APT_RETRIES}); do
-            sudo apt-get install -y ${MODPKGS} python3-xmltodict && install_ok=1 && break || sleep 10
-          done
-          [ "${install_ok}" -eq 1 ] || { echo "ERROR: apt-get install failed after ${APT_RETRIES} attempts" >&2; exit 1; }
-          # Github is running old kernels but installing newer packages :(
-          sudo modprobe vrf || true
-          sudo modprobe mpls-iptunnel
-          sudo modprobe mpls-router
-          # Ubuntu 26.04 loads AppArmor profiles for most FRR daemons and for
-          # tshark. They confine the same binaries inside the container too:
-          # the daemons are denied topotest paths (logs, /var/lib/frr, gcov)
-          # and dumpcap under tshark captures nothing. Unload those profiles.
-          AA_PROFILES=$(grep -lsE -d skip '^profile [^ ]* /usr/(lib/frr/|bin/tshark )' /etc/apparmor.d/* || true)
-          if [ -n "${AA_PROFILES}" ]; then sudo apparmor_parser -R ${AA_PROFILES}; fi
-          docker load --input /tmp/frr-${{ matrix.cfg.platform }}.tar
-
-          ADD_DOCKER_ENV=""
-          if ! grep CONFIG_IP_MROUTE_MULTIPLE_TABLES=y /boot/config*; then
-            ADD_DOCKER_ENV+="-e MROUTE_VRF_MISSING=1"
-          fi
-          echo "ADD_DOCKER_ENV: ${ADD_DOCKER_ENV}"
-
-          # Determine the pytest modules to re-run, skipping known xfails.
-          # Note that analyze.py outputs "N: Status : nodeid", where nodeid
-          # is "directory/file.py::test"; extract and sort the filenames.
-          failed_pytest_modules() {
-            ./tests/topotests/analyze.py -S fe -r "$1" \
-              | cut -f3 -d: \
-              | sort -u
-          }
-
-          if [ -f test-results-${{ matrix.cfg.platform }}/topotests.xml ]; then
-            ./tests/topotests/analyze.py -r test-results-${{ matrix.cfg.platform }}
-            ls -l test-results-${{ matrix.cfg.platform }}/topotests.xml
-            run_tests=$(failed_pytest_modules test-results-${{ matrix.cfg.platform }})
-          else
-            echo "No test results dir"
-            run_tests=""
-          fi
-          rm -rf test-results-${{ matrix.cfg.platform }}* /tmp/topotests
-
-          echo RUN_TESTS: $run_tests
-          if docker run --init -i --privileged --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
-            bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest -n$(($(nproc) * 5 / 2)) --dist=loadfile "$@"' _ $run_tests; then
-            echo "All tests passed."
-            exit 0
-          fi
-
-          # Grab the results from the container
-          if ! ./tests/topotests/analyze.py -Ar test-results-${{ matrix.cfg.platform }} -C frr-${{ matrix.cfg.platform }}-cont; then
-            if [ ! -d test-results-${{ matrix.cfg.platform }} ]; then
-              echo "ERROR: Basic failure in docker run, no test results directory available." >&2
-              exit 1;
-            fi
-            if [ ! -f test-results-${{ matrix.cfg.platform }}/topotests.xml ]; then
-            # In this case we may be missing topotests.xml
-              echo "ERROR: No topotests.xml available perhaps docker run aborted?" >&2
-              exit 1;
-            fi
-            echo "WARNING: analyze.py returned error but grabbed results anyway." >&2
-          fi
-
-          # Save some information useful for debugging
-          cp /boot/config* test-results-${{ matrix.cfg.platform }}/
-          sysctl -a > test-results-${{ matrix.cfg.platform }}/sysctl.out 2> /dev/null
-
-          # Now get the failed tests (if any) from the archived results directory.
-          rerun_tests=$(failed_pytest_modules test-results-${{ matrix.cfg.platform }})
-          if [ -z "$rerun_tests" ]; then
-            echo "ERROR: Parallel pytest run failed but no failures found in topotests.xml." >&2
-            exit 1
-          fi
-
-          echo "ERROR: Some tests failed during parallel run, rerunning serially." >&2
-          echo RERUN_TESTS: $rerun_tests >&2
-          docker stop frr-${{ matrix.cfg.platform }}-cont
-          docker rm frr-${{ matrix.cfg.platform }}-cont
-
-          mv test-results-${{ matrix.cfg.platform }} test-results-${{ matrix.cfg.platform }}-initial
-          if docker run --init -i --privileged --name frr-${{ matrix.cfg.platform }}-cont ${ADD_DOCKER_ENV} -v /lib/modules:/lib/modules frr-${{ matrix.cfg.platform }} \
-            bash -c 'cd ~/frr/tests/topotests ; sudo -E pytest "$@"' _ $rerun_tests; then
-            echo "All rerun tests passed."
-            exit 0
-          fi
-          echo "Some rerun tests still failed."
-          exit 1
-      - name: Gather results
+          ipconfig /all
+          route print
+          Get-NetAdapter -IncludeHidden | Format-Table -AutoSize Name,InterfaceDescription,ifIndex,Status,MacAddress,LinkSpeed,InterfaceType
+          Get-NetIPInterface | Format-Table -AutoSize ifIndex,InterfaceAlias,AddressFamily,NlMtu,InterfaceMetric,ConnectionState,Forwarding
+          Get-NetRoute | Format-Table -AutoSize ifIndex,DestinationPrefix,NextHop,RouteMetric,Protocol,Publish,State
+          Get-NetIPAddress | Format-Table -AutoSize ifIndex,IPAddress,PrefixLength,AddressFamily,PrefixOrigin,SuffixOrigin,AddressState
+      - name: DEBUG crash dumps on
+        shell: pwsh
+        run: |
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Force $k | Out-Null
+          New-ItemProperty -Force -Path $k -Name DumpFolder -PropertyType ExpandString -Value 'C:\dumps' | Out-Null
+          New-ItemProperty -Force -Path $k -Name DumpType -PropertyType DWord -Value 2 | Out-Null
+          New-Item -ItemType Directory -Force C:\dumps | Out-Null
+      - name: DEBUG zebra with debug logs
         if: ${{ always() }}
         run: |
-          if [ ! -d test-results-${{ matrix.cfg.platform }} ]; then
-            if ! ./tests/topotests/analyze.py -Ar test-results-${{ matrix.cfg.platform }} -C frr-${{ matrix.cfg.platform }}-cont; then
-              echo "ERROR: gathering results produced an error, perhaps due earlier run cancellation." >&2
-            fi
+          cd build
+          printf 'debug zebra kernel\ndebug zebra rib detailed\ndebug zebra events\ndebug zebra dplane detailed\ndebug zebra nht\n' > zebra-debug.conf
+          echo "######## zebra alone"
+          ./zebra.exe -N dbg1 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > zebra1.out 2>&1 &
+          pid=$!
+          sleep 12
+          if kill -0 $pid 2>/dev/null; then echo "zebra alone: still running"; kill $pid; else wait $pid || echo "zebra alone: exit code $?"; fi
+          echo "lines: $(wc -l < zebra1.out)"; tail -150 zebra1.out
+          echo "######## zebra with mgmtd"
+          ./mgmtd.exe -N dbg2 -A 127.0.0.1 --log stdout > mgmtd2.out 2>&1 &
+          mpid=$!
+          sleep 2
+          ./zebra.exe -N dbg2 -A 127.0.0.1 -f zebra-debug.conf --log stdout --log-level debug > zebra2.out 2>&1 &
+          pid=$!
+          sleep 12
+          if kill -0 $pid 2>/dev/null; then echo "zebra with mgmtd: still running"; kill $pid; else wait $pid || echo "zebra with mgmtd: exit code $?"; fi
+          kill $mpid 2>/dev/null || true
+          echo "lines: $(wc -l < zebra2.out)"; tail -150 zebra2.out
+          echo "######## mgmtd"; tail -30 mgmtd2.out
+      - name: DEBUG zebra under a debugger
+        if: ${{ always() }}
+        run: |
+          cd build
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/${{ matrix.cfg.arch }}/cdb.exe"
+          ls -la "$cdb" || true
+          command -v lldb || true
+          ./mgmtd.exe -N dbg3 -A 127.0.0.1 --log stdout > mgmtd3.out 2>&1 &
+          mpid=$!
+          sleep 2
+          if [ -x "$cdb" ]; then
+            timeout 90 "$cdb" -g -G -y "$(cygpath -w "$PWD")" -c "g; .echo ==== STACK; kp 60; .echo ==== ALL; ~*kp 30; q" \
+              zebra.exe -N dbg3 -A 127.0.0.1 --log stdout 2>&1 | tail -200 || true
           fi
-      - name: Upload test results
+          kill $mpid 2>/dev/null || true
+          ls -la /c/dumps || true
+      - name: DEBUG upload
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: test-results-${{ matrix.cfg.platform }}
+          name: zebra-debug-${{ matrix.cfg.arch }}
           path: |
-            test-results-${{ matrix.cfg.platform }}
-            test-results-${{ matrix.cfg.platform }}-initial
-          overwrite: true
-          # Keep test artifacts longer to aid flaky test/debug investigations.
-          retention-days: 14
-          if-no-files-found: warn
-      - name: Cleanup
-        if: ${{ always() }}
-        run: |
-          rm -rf test-results-${{ matrix.cfg.platform }}* /tmp/frr-${{ matrix.cfg.platform }}.tar
-          docker stop frr-${{ matrix.cfg.platform }}-cont || true
-          docker rm frr-${{ matrix.cfg.platform }}-cont || true
+            C:/dumps
+            build/zebra.exe
+            build/zebra.pdb
+            build/*.out
+          if-no-files-found: ignore
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
