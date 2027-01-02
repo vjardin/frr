@@ -829,8 +829,8 @@ void isis_route_verify_table(struct isis_area *area, struct route_table *table,
  * FIXME: Is it right place to do it at all? Maybe we should push both levels
  * to the RIB with different zebra route types and let RIB handle this? */
 /*
- * Delete the routes a flex-algo SPF no longer computes. Verifying the merged
- * routes deletes only the inactive routes that were merged, and one left in a
+ * Delete the routes an SPF no longer computes. Verifying the merged routes
+ * deletes only the inactive routes that were merged, and one left in a
  * flex-algo table would keep feeding its stale Segment Routing information
  * into the merge.
  */
@@ -868,6 +868,8 @@ void isis_route_verify_merge(struct isis_area *area, struct route_table *level1_
 		if (isis_route_table_algorithm(tables[i]) != SR_ALGORITHM_SPF)
 			isis_route_purge_inactive(area, tables[i]);
 	_isis_route_verify_merge(area, tables, tables_backup, tree);
+	isis_route_purge_inactive(area, level1_table);
+	isis_route_purge_inactive(area, level2_table);
 }
 
 /*
@@ -938,7 +940,8 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 			struct isis_route_info *mrinfo = mrnode->info;
 			if (mrinfo) {
 				route_unlock_node(mrnode);
-				if (!isis_route_preferred_earlier(tables, i, prefix, src_p))
+				if (CHECK_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ACTIVE) &&
+				    !isis_route_preferred_earlier(tables, i, prefix, src_p))
 					set_merge_route_info_sr_algo(mrinfo, rinfo);
 
 				if (CHECK_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
@@ -958,6 +961,10 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 							 ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 						UNSET_FLAG(rinfo->flag,
 							   ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
+						if (algorithm == SR_ALGORITHM_SPF)
+							memcpy(mrinfo->sr_algo_previous,
+							       rinfo->sr_algo,
+							       sizeof(mrinfo->sr_algo_previous));
 					}
 					continue;
 				} else if (CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ACTIVE)) {
@@ -978,6 +985,9 @@ static void _isis_route_verify_merge(struct isis_area *area, struct route_table 
 						UNSET_FLAG(mrinfo->flag,
 							   ISIS_ROUTE_FLAG_ZEBRA_INSTALLED);
 					}
+					memcpy(rinfo->sr_algo_previous, mrinfo->sr_algo,
+					       sizeof(rinfo->sr_algo_previous));
+					mrnode->info = rinfo;
 				} else if (CHECK_FLAG(mrinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED)) {
 					continue;
 				}
@@ -1040,7 +1050,7 @@ void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *t
 			continue;
 		rinfo = rnode->info;
 
-		if (!rinfo->backup)
+		if (!rinfo->backup || !CHECK_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_INSTALLED))
 			continue;
 
 		if (!nexthoplookup(rinfo->nexthops, family, nexthop_addr, ifindex))
