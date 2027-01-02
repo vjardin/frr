@@ -1066,10 +1066,10 @@ void isis_route_switchover_nexthop(struct isis_area *area, struct route_table *t
 		/* Switchover route. */
 		isis_route_remove_previous_sid(area, prefix, rinfo);
 		UNSET_FLAG(rinfo->flag, ISIS_ROUTE_FLAG_ZEBRA_SYNCED);
-		isis_route_update(area, prefix, src_p, rinfo->backup);
+		isis_route_update(area, prefix, src_p, rnode_bck->info);
 
 		/* Move the backup to the table of the primary routes. */
-		rnode->info = rinfo->backup;
+		rnode->info = rnode_bck->info;
 		rnode_bck->info = NULL;
 		route_unlock_node(rnode_bck);
 		route_unlock_node(rnode_bck);
