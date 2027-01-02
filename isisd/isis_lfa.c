@@ -687,12 +687,6 @@ static int tilfa_build_repair_list(struct isis_spftree *spftree_pc, struct isis_
 		listnode_add_head(repair_list, &sid_pnode);
 
 		/* Apply repair list. */
-		if (spftree_pc->area->srdb.config.msd &&
-		    listcount(repair_list) > spftree_pc->area->srdb.config.msd) {
-			zlog_warn("ISIS-LFA: list of repair segments exceeds locally configured MSD (%u > %u)",
-				  listcount(repair_list), spftree_pc->area->srdb.config.msd);
-			return -1;
-		}
 		if (tilfa_repair_list_apply(spftree_pc, vertex_dest, vertex, repair_list) != 0)
 			return -1;
 		return 0;
@@ -820,6 +814,23 @@ static bool lfa_check_needs_protection(const struct isis_spftree *spftree_pc,
 					    &spftree_pc->lfa.protected_resource);
 }
 
+static void tilfa_remove_long_paths(const struct isis_spftree *spftree_pc,
+				    struct isis_vertex *vertex)
+{
+	uint8_t msd = spftree_pc->area->srdb.config.msd ?: MPLS_MAX_LABELS;
+	struct listnode *node, *nnode;
+	struct isis_vertex_adj *vadj;
+
+	for (ALL_LIST_ELEMENTS(vertex->Adj_N, node, nnode, vadj)) {
+		if (!vadj->label_stack || vadj->label_stack->num_labels <= msd)
+			continue;
+		zlog_warn("ISIS-LFA: list of repair segments exceeds the MSD (%u > %u)",
+			  vadj->label_stack->num_labels, msd);
+		list_delete_node(vertex->Adj_N, node);
+		isis_vertex_adj_free(vadj);
+	}
+}
+
 /**
  * Check if the given SPF vertex needs protection and, if so, compute and
  * install the corresponding repair paths.
@@ -890,6 +901,9 @@ int isis_tilfa_check(struct isis_spftree *spftree_pc, struct isis_vertex *vertex
 	ret = tilfa_build_repair_list(spftree_pc, vertex, vertex, NULL, &used_pnodes, repair_list);
 	isis_spf_node_list_clear(&used_pnodes);
 	list_delete(&repair_list);
+	tilfa_remove_long_paths(spftree_pc, vertex);
+	if (list_isempty(vertex->Adj_N))
+		ret = -1;
 	if (ret != 0)
 		zlog_warn("ISIS-LFA: failed to compute repair path(s) of %s %s w.r.t %s",
 			  vtype2string(vertex->type), vid2string(vertex, buf, sizeof(buf)),
